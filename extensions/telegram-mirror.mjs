@@ -26,14 +26,48 @@ import {
 const TMUX_NOT_INSTALLED_MSG = "tmux is not installed. Install it with:\n\n  sudo apt install tmux        (Debian/Ubuntu)\n  sudo dnf install tmux        (Fedora)\n  sudo pacman -S tmux          (Arch)\n  brew install tmux            (macOS)\n\nThen start Pi inside a tmux session and try again.";
 
 // Coding CLIs the gateway can dispatch to directly, each with its default
-// model and reasoning effort.
+// model, reasoning effort, and permission-skipping flag.
 const CODING_CLIS = {
-  agy: { bin: "agy", model: "gemini-4-hydrogen-xhigh", effort: "xhigh" },
-  codebuddy: { bin: "codebuddy", model: "deepseek-v4.1-flash", effort: "high" },
+  agy: {
+    bin: "agy",
+    model: "gemini-4-hydrogen-xhigh",
+    effort: "xhigh",
+    skipFlag: "--dangerously-skip-permissions",
+    printFlag: "-p",
+  },
+  codebuddy: {
+    bin: "codebuddy",
+    model: "deepseek-v4.1-flash",
+    effort: "high",
+    skipFlag: "--dangerously-skip-permissions",
+    printFlag: "-p",
+  },
+  opencode: {
+    bin: "$HOME/.opencode/bin/opencode",
+    subcommand: "run",
+    model: "opencode/muse-ember-1.1-free",
+    effort: "high",
+    effortViaModelVariant: true,
+    skipFlag: "--auto",
+  },
 };
 
 function shellQuote(value) {
   return `'${String(value).replace(/'/g, `'\\''`)}'`;
+}
+
+function buildInvocation(cli, prompt) {
+  const parts = [cli.bin];
+  if (cli.subcommand) parts.push(cli.subcommand);
+  if (cli.model) {
+    const model = cli.effort && cli.effortViaModelVariant ? `${cli.model}#${cli.effort}` : cli.model;
+    parts.push("--model", shellQuote(model));
+  }
+  if (cli.effort && !cli.effortViaModelVariant) parts.push("--effort", shellQuote(cli.effort));
+  if (cli.skipFlag) parts.push(cli.skipFlag);
+  if (cli.printFlag) parts.push(cli.printFlag);
+  parts.push(shellQuote(prompt));
+  return parts.join(" ");
 }
 
 function promptSlug(prompt) {
@@ -321,6 +355,7 @@ export default function telegramMirror(pi) {
           "• `/menu` — Interact with active terminal menu",
           "• `/agy <prompt>` — Dispatch a coding prompt to agy in a tmux session",
           "• `/codebuddy <prompt>` — Dispatch a coding prompt to codebuddy in a tmux session",
+          "• `/opencode <prompt>` — Dispatch a coding prompt to opencode in a tmux session",
           "• `/commands` — List all slash commands",
           "• `/help` — Display bot commands",
         ];
@@ -353,6 +388,7 @@ export default function telegramMirror(pi) {
           "• `/menu capture` — Force menu capture with navigation",
           "• `/agy <prompt>` — Dispatch a coding prompt to agy in a tmux session",
           "• `/codebuddy <prompt>` — Dispatch a coding prompt to codebuddy in a tmux session",
+          "• `/opencode <prompt>` — Dispatch a coding prompt to opencode in a tmux session",
           "• `/help` — Display this command list",
         ].join("\n");
         await mirror(helpText, s).catch(() => {});
@@ -365,7 +401,7 @@ export default function telegramMirror(pi) {
   const registerCodingCommand = (name) => {
     const cli = CODING_CLIS[name];
     pi.registerCommand(name, {
-      description: `Dispatch a coding prompt to ${cli.bin} in a tmux session`,
+      description: `Dispatch a coding prompt to ${name} in a tmux session`,
       handler: async (args, ctx) => {
         const prompt = String(args || "").trim();
         const s = get(process.cwd());
@@ -387,7 +423,7 @@ export default function telegramMirror(pi) {
 
         const script = [
           "set -o pipefail",
-          `${cli.bin} --model ${shellQuote(cli.model)} --effort ${shellQuote(cli.effort)} --dangerously-skip-permissions -p ${shellQuote(prompt)} 2>&1 | tee ${shellQuote(logPath)}`,
+          `${buildInvocation(cli, prompt)} 2>&1 | tee ${shellQuote(logPath)}`,
           'rc=${PIPESTATUS[0]}',
           'echo "EXIT=$rc"',
           "sleep 600",
@@ -404,8 +440,8 @@ export default function telegramMirror(pi) {
         }
 
         return reply([
-          `🚀 Dispatched to \`${cli.bin}\` in tmux session \`${session}\``,
-          `Model: \`${cli.model}\` (effort \`${cli.effort}\`)`,
+          `🚀 Dispatched to \`${name}\` in tmux session \`${session}\``,
+          `Model: \`${cli.model}\`${cli.effort ? ` (effort \`${cli.effort}\`)` : ""}`,
           `Log: \`${logPath}\``,
           "",
           "```bash",
@@ -419,6 +455,7 @@ export default function telegramMirror(pi) {
   };
   registerCodingCommand("agy");
   registerCodingCommand("codebuddy");
+  registerCodingCommand("opencode");
 
   pi.registerCommand("menu", {
     description: "Capture and interact with Pi's interactive menu",
@@ -770,7 +807,7 @@ export default function telegramMirror(pi) {
 
       // ── Determine how to forward the message ──
       const EXTENSION_COMMANDS = new Set([
-        "/clear", "/compact_session", "/abort", "/stop", "/status", "/help", "/menu", "/commands", "/model", "/agy", "/codebuddy"
+        "/clear", "/compact_session", "/abort", "/stop", "/status", "/help", "/menu", "/commands", "/model", "/agy", "/codebuddy", "/opencode"
       ]);
       const commandName = trimmedBody.split(/\s+/)[0].toLowerCase();
       const isRegisteredCommand = EXTENSION_COMMANDS.has(commandName) ||
