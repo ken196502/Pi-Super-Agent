@@ -2,6 +2,7 @@
 import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
+import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { configuredBotNames, exportMarkdownTablesToHtmlFile, extractMarkdownTables, formatReplyPrompt, normalizeBotName, translateInboundSlashCommand, resolveInboundWsUrl } from "../src/lib.mjs";
 import { connectInboundClient } from "../src/inbound-ws.mjs";
@@ -23,6 +24,22 @@ import {
 } from "../src/tmux-utils.mjs";
 
 const TMUX_NOT_INSTALLED_MSG = "tmux is not installed. Install it with:\n\n  sudo apt install tmux        (Debian/Ubuntu)\n  sudo dnf install tmux        (Fedora)\n  sudo pacman -S tmux          (Arch)\n  brew install tmux            (macOS)\n\nThen start Pi inside a tmux session and try again.";
+
+// Coding CLIs the gateway can dispatch to directly, each with its default
+// model and reasoning effort.
+const CODING_CLIS = {
+  agy: { bin: "agy", model: "gemini-4-hydrogen-xhigh", effort: "xhigh" },
+  codebuddy: { bin: "codebuddy", model: "deepseek-v4.1-flash", effort: "high" },
+};
+
+function shellQuote(value) {
+  return `'${String(value).replace(/'/g, `'\\''`)}'`;
+}
+
+function promptSlug(prompt) {
+  const slug = String(prompt).toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "");
+  return (slug.split("-").slice(0, 5).join("-") || "task").slice(0, 40).replace(/-+$/g, "");
+}
 
 function readDotEnv(cwd) {
   const values = {};
@@ -302,6 +319,8 @@ export default function telegramMirror(pi) {
           "• `/status` — View current model & token usage",
           "• `/abort` or `/stop` — Abort current operation",
           "• `/menu` — Interact with active terminal menu",
+          "• `/agy <prompt>` — Dispatch a coding prompt to agy in a tmux session",
+          "• `/codebuddy <prompt>` — Dispatch a coding prompt to codebuddy in a tmux session",
           "• `/commands` — List all slash commands",
           "• `/help` — Display bot commands",
         ];
@@ -332,12 +351,74 @@ export default function telegramMirror(pi) {
           "• `/menu` — Capture and display interactive menu from Pi",
           "• `/menu <number>` — Select menu option by number",
           "• `/menu capture` — Force menu capture with navigation",
+          "• `/agy <prompt>` — Dispatch a coding prompt to agy in a tmux session",
+          "• `/codebuddy <prompt>` — Dispatch a coding prompt to codebuddy in a tmux session",
           "• `/help` — Display this command list",
         ].join("\n");
         await mirror(helpText, s).catch(() => {});
       }
     },
   });
+
+  // /agy and /codebuddy: dispatch the prompt straight to a coding CLI inside a
+  // named tmux session, bypassing the Pi agent entirely.
+  const registerCodingCommand = (name) => {
+    const cli = CODING_CLIS[name];
+    pi.registerCommand(name, {
+      description: `Dispatch a coding prompt to ${cli.bin} in a tmux session`,
+      handler: async (args, ctx) => {
+        const prompt = String(args || "").trim();
+        const s = get(process.cwd());
+        const workdir = ctx?.cwd || process.cwd();
+        const reply = async (text) => {
+          if (s.to && s.token) await mirror(text, s).catch(() => {});
+          else ctx?.ui?.notify?.(text, "info");
+        };
+
+        if (!prompt) return reply(`Usage: /${name} <prompt>`);
+        if (!isTmuxInstalled()) return reply(TMUX_NOT_INSTALLED_MSG);
+
+        const base = `${name}-${promptSlug(prompt)}-coding`;
+        let session = base;
+        for (let i = 2; tmuxSessionExists(session); i += 1) session = `${base}-${i}`;
+
+        const logPath = path.join(workdir, ".tmp", `${session}.log`);
+        fs.mkdirSync(path.dirname(logPath), { recursive: true });
+
+        const script = [
+          "set -o pipefail",
+          `${cli.bin} --model ${shellQuote(cli.model)} --effort ${shellQuote(cli.effort)} --dangerously-skip-permissions -p ${shellQuote(prompt)} 2>&1 | tee ${shellQuote(logPath)}`,
+          'rc=${PIPESTATUS[0]}',
+          'echo "EXIT=$rc"',
+          "sleep 600",
+        ].join("; ");
+
+        const result = spawnSync(
+          "tmux",
+          ["new-session", "-d", "-s", session, "-c", workdir, `bash -c ${shellQuote(script)}`],
+          { encoding: "utf8" },
+        );
+        if (result.status !== 0) {
+          const detail = (result.stderr || result.error?.message || "tmux new-session failed").trim();
+          return reply(`❌ Failed to start ${name} session: ${detail}`);
+        }
+
+        return reply([
+          `🚀 Dispatched to \`${cli.bin}\` in tmux session \`${session}\``,
+          `Model: \`${cli.model}\` (effort \`${cli.effort}\`)`,
+          `Log: \`${logPath}\``,
+          "",
+          "```bash",
+          `tmux attach -t ${session}`,
+          `tmux capture-pane -p -t ${session}`,
+          `tmux kill-session -t ${session}`,
+          "```",
+        ].join("\n"));
+      },
+    });
+  };
+  registerCodingCommand("agy");
+  registerCodingCommand("codebuddy");
 
   pi.registerCommand("menu", {
     description: "Capture and interact with Pi's interactive menu",
@@ -689,7 +770,7 @@ export default function telegramMirror(pi) {
 
       // ── Determine how to forward the message ──
       const EXTENSION_COMMANDS = new Set([
-        "/clear", "/compact_session", "/abort", "/stop", "/status", "/help", "/menu", "/commands", "/model"
+        "/clear", "/compact_session", "/abort", "/stop", "/status", "/help", "/menu", "/commands", "/model", "/agy", "/codebuddy"
       ]);
       const commandName = trimmedBody.split(/\s+/)[0].toLowerCase();
       const isRegisteredCommand = EXTENSION_COMMANDS.has(commandName) ||
